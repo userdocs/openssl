@@ -1,0 +1,131 @@
+name: ci - checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  sh-checker:
+    # x86_64 runner: the action ships amd64 shellcheck/shfmt binaries, which cannot run on the arm runner (it then lints nothing and passes)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run the sh-checker
+        id: sh-checker
+        uses: luizm/action-sh-checker@v0.10.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SHELLCHECK_OPTS: -e SC2034,SC1091 # It is possible to exclude some shellcheck warnings.
+          SHFMT_OPTS: -s -bn -ci -sr -i 0 # Same options as tools/dev/verify.conf.bash and .editorconfig
+        with:
+          sh_checker_comment: true
+          sh_checker_exclude: ""
+
+      - name: Write summary
+        if: always()
+        env:
+          STEP_OUTCOME: ${{ steps.sh-checker.outcome }}
+        run: |
+          {
+            printf '### Shell Checker (`shellcheck` + `shfmt`)\n\n'
+            printf '| Check | Result | Options |\n'
+            printf '| :--- | :---: | :--- |\n'
+            printf '| `sh-checker` | `%s` | `SHELLCHECK_OPTS="-e SC2034,SC1091"`, `SHFMT_OPTS="-s -bn -ci -sr -i 0"` |\n' "${STEP_OUTCOME}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  zizmor-checker:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run zizmor 🌈
+        id: zizmor
+        uses: zizmorcore/zizmor-action@v0.10.0
+        with:
+          advanced-security: false # the SARIF mode passes even when zizmor reports findings
+
+      - name: Write summary
+        if: always()
+        env:
+          STEP_OUTCOME: ${{ steps.zizmor.outcome }}
+        run: |
+          {
+            printf '### Zizmor Security Audit\n\n'
+            printf '| Check | Result |\n'
+            printf '| :--- | :---: |\n'
+            printf '| `zizmor` | `%s` |\n' "${STEP_OUTCOME}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  lockfile-checker:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      # Run "gh actions-lock" and commit .github/workflows/ after any change to a "uses:" line
+      - name: Verify actions.lock
+        uses: github/gh-actions-lock@verify/v0.5.1
+
+  editorconfig-checker:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: editorconfig-checker
+        env:
+          # Update the version and the arm64 checksum together
+          EC_VERSION: "v4.1.0"
+          EC_SHA256: "ed84e86445d4880cc6098626b70c70e74348a9ce6831842fdc56f0cf16cd28e9"
+        run: |
+          ec_archive="${RUNNER_TEMP}/editorconfig-checker.tar.gz"
+          curl -fsSL --retry 3 -o "${ec_archive}" "https://github.com/editorconfig-checker/editorconfig-checker/releases/download/${EC_VERSION}/editorconfig-checker-linux-arm64.tar.gz"
+          printf '%s  %s\n' "${EC_SHA256}" "${ec_archive}" | sha256sum --check --strict
+          tar xzf "${ec_archive}" -C "${RUNNER_TEMP}"
+
+          ec_log="$(mktemp)"
+          trap 'rm -f -- "${ec_log}"' EXIT
+          set +e
+          "${RUNNER_TEMP}/editorconfig-checker" -format gcc --exclude '^(docs/.*|patches/.*)$' | sed 's/\x1b\[[0-9;]*m//g' | tee "${ec_log}"
+          exit_code="${PIPESTATUS[0]}"
+          set -e
+          {
+            printf '### EditorConfig Checker\n\n'
+            printf '| Check | Exit Code |\n'
+            printf '| :--- | :---: |\n'
+            printf '| `editorconfig-checker` | `%s` |\n\n' "${exit_code}"
+            if [[ -s "${ec_log}" ]]; then
+              printf '```text\n'
+              cat "${ec_log}"
+              printf '```\n'
+            else
+              printf 'No formatting issues found.\n'
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+          exit "${exit_code}"
